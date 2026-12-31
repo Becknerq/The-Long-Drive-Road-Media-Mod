@@ -1,0 +1,975 @@
+mod godot_window;
+
+use godot::global::MouseButtonMask;
+use godot::init::*;
+use godot::prelude::*;
+use godot::classes::{Control, DisplayServer, IControl, Input, InputEventMouseButton, InputEventMouseMotion, InputEventKey, ProjectSettings};
+use godot::global::{Key, MouseButton};
+use lazy_static::lazy_static;
+use serde_json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use wry::{WebViewBuilder, WebContext, Rect, WebViewAttributes, PageLoadEvent};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
+use wry::http::Request;
+
+use crate::godot_window::GodotWindow;
+
+#[cfg(target_os = "windows")]
+use {
+    raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    windows::Win32::Foundation::HWND,
+    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow,
+};
+
+// Required for Windows to link against the wevtapi library for webview2,
+// not sure why webview2-com-sys doesn't do this automatically.
+#[cfg(target_os = "windows")]
+#[link(name = "wevtapi")]
+extern "system" {}
+
+struct GodotWRY;
+
+#[cfg(all(target_os = "windows", feature = "tv-capture-prototype"))]
+enum CaptureTestState {
+    Idle,
+    Pending,
+    Ready(Vec<u8>),
+    Failed(String),
+}
+
+#[gdextension]
+unsafe impl ExtensionLibrary for GodotWRY {}
+
+#[derive(GodotClass)]
+#[class(base=Control)]
+struct RoadMediaWebView {
+    base: Base<Control>,
+    webview: Option<wry::WebView>,
+    referer_applied: Arc<AtomicBool>,
+    #[cfg(all(target_os = "windows", feature = "tv-capture-prototype"))]
+    capture_test: Arc<Mutex<CaptureTestState>>,
+    previous_screen_position: Vector2,
+    previous_viewport_size: Vector2i,
+    previous_window_position: Vector2i,
+    #[export]
+    full_window_size: bool,
+    #[export]
+    url: GString,
+    #[export]
+    html: GString,
+    #[export]
+    data_directory: GString,
+    #[export]
+    transparent: bool,
+    #[export]
+    background_color: Color,
+    #[export]
+    devtools: bool,
+    #[export]
+    headers: Dictionary,
+    #[export]
+    user_agent: GString,
+    #[export]
+    zoom_hotkeys: bool,
+    #[export]
+    clipboard: bool,
+    #[export]
+    incognito: bool,
+    #[export]
+    focused_when_created: bool,
+    #[export]
+    forward_input_events: bool,
+    #[export]
+    autoplay: bool,
+}
+
+#[godot_api]
+impl IControl for RoadMediaWebView {
+    fn init(base: Base<Control>) -> Self {
+        Self {
+            base,
+            webview: None,
+            referer_applied: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(target_os = "windows", feature = "tv-capture-prototype"))]
+            capture_test: Arc::new(Mutex::new(CaptureTestState::Idle)),
+            previous_screen_position: Vector2::default(),
+            previous_viewport_size: Vector2i::default(),
+            previous_window_position: Vector2i::default(),
+            full_window_size: true,
+            url: "https://github.com/doceazedo/godot_wry".into(),
+            html: "".into(),
+            data_directory: "user://".into(),
+            transparent: false,
+            background_color: Color::from_rgb(1.0, 1.0, 1.0),
+            devtools: true,
+            headers: Dictionary::new(),
+            user_agent: "".into(),
+            zoom_hotkeys: false,
+            clipboard: true,
+            incognito: false,
+            focused_when_created: true,
+            forward_input_events: true,
+            autoplay: false,
+        }
+    }
+
+    fn ready(&mut self) {
+        self.create_webview();
+    }
+
+    fn process(&mut self, _delta: f64) {
+        self.update_webview();
+    }
+}
+
+#[godot_api]
+impl RoadMediaWebView {
+    #[signal]
+    fn ipc_message(message: GString);
+
+    #[signal]
+    fn page_load_started(message: GString);
+
+    #[signal]
+    fn page_load_finished(message: GString);
+
+    #[func]
+    fn update_webview(&mut self) {
+        if let Some(_) = &self.webview {
+            let viewport_size = self.base().get_tree().expect("Could not get tree").get_root().expect("Could not get viewport").get_size();
+            let window_position = DisplayServer::singleton().window_get_position();
+
+            let needs_resize = self.base().get_screen_position() != self.previous_screen_position
+                || viewport_size != self.previous_viewport_size
+                || window_position != self.previous_window_position;
+
+            if needs_resize {
+                self.previous_screen_position = self.base().get_screen_position();
+                self.previous_viewport_size = viewport_size;
+                self.previous_window_position = window_position;
+                self.resize();
+            }
+
+            #[cfg(target_os = "linux")]
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+        }
+    }
+
+    #[func]
+    fn create_webview(&mut self) {
+        let display_server = DisplayServer::singleton();
+        if display_server.get_name() == "headless".into()
+        {
+            godot_warn!("Godot WRY: Headless mode detected. webview will not be created.");
+            return;
+        }
+
+        let window = GodotWindow;
+
+        let base = Arc::new(Mutex::new(self.base().clone()));
+        let resolved_data_directory: Option<PathBuf> = if !self.data_directory.is_empty() {
+            let data_directory = self.data_directory.to_string();
+
+            if data_directory.starts_with("user://") {
+                let path_without_prefix = data_directory.trim_start_matches("user://");
+
+                let project_settings = ProjectSettings::singleton();
+                let base_path = project_settings.globalize_path("user://").to_string();
+                let mut absolute_path = PathBuf::from(base_path);
+                absolute_path.push(path_without_prefix);
+
+                if let Err(error) = std::fs::create_dir_all(&absolute_path) {
+                    godot_error!("RoadMedia WebView data directory failed: {error}");
+                    return;
+                }
+
+                Some(absolute_path)
+            } else {
+                let path = PathBuf::from(&data_directory);
+                if let Err(error) = std::fs::create_dir_all(&path) {
+                    godot_error!("RoadMedia WebView data directory failed: {error}");
+                    return;
+                }
+                Some(path)
+            }
+        } else {
+            None
+        };
+        let mut context = WebContext::new(resolved_data_directory);
+        let webview_builder = WebViewBuilder::with_attributes(WebViewAttributes {
+            context: Some(&mut context),
+            url: if self.html.is_empty() { Some(String::from(&self.url)) } else { None },
+            html: if self.url.is_empty() { Some(String::from(&self.html)) } else { None },
+            transparent: self.transparent,
+            devtools: self.devtools,
+            // headers: Some(HeaderMap::try_from(self.headers.iter_shared().typed::<GString, Variant>()).unwrap_or_default()),
+            user_agent: if self.user_agent.is_empty() { None } else { Some(String::from(&self.user_agent)) },
+            zoom_hotkeys_enabled: self.zoom_hotkeys,
+            clipboard: self.clipboard,
+            incognito: self.incognito,
+            focused: self.focused_when_created,
+            autoplay: self.autoplay,
+            accept_first_mouse: true,
+            ..Default::default()
+        })
+            .with_ipc_handler({
+                let base = Arc::clone(&base);
+                let forward_input_events = self.forward_input_events;
+                move |req: Request<String>| {
+                    if !forward_input_events {
+                        return;
+                    }
+                    let mut base = base.lock().unwrap();
+                    let body = req.body().as_str();
+                    
+                    if let Ok(json_value) = serde_json::from_str::<serde_json::Value>(body) {
+                        if let Some(event_type) = json_value.get("type").and_then(|t| t.as_str()) {
+                            match event_type {
+                                "_mouse_move" => {
+                                    let x = json_value.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let y = json_value.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    
+                                    let movement_x = json_value.get("movementX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let movement_y = json_value.get("movementY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    
+                                    let mut event = InputEventMouseMotion::new_gd();
+                                    event.set_position(Vector2::new(x, y));
+                                    event.set_global_position(Vector2::new(x, y));
+                                    
+                                    let button_mask = CURRENT_BUTTON_MASK.lock().unwrap();
+                                    event.set_button_mask(*button_mask);
+
+                                    event.set_relative(Vector2::new(movement_x, movement_y));
+                                    
+                                    Input::singleton().parse_input_event(&event);
+                                    return;
+                                },
+                                
+                                "_mouse_down" | "_mouse_up" => {
+                                    let x = json_value.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let y = json_value.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let button = json_value.get("button").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                    
+                                    let godot_button = match button {
+                                        0 => MouseButton::LEFT,
+                                        1 => MouseButton::MIDDLE,
+                                        2 => MouseButton::RIGHT,
+                                        3 => MouseButton::WHEEL_UP,
+                                        4 => MouseButton::WHEEL_DOWN,
+                                        _ => MouseButton::LEFT, // default to left button
+                                    };
+                                    
+                                    let pressed = event_type == "_mouse_down";
+                                    let mask = match godot_button {
+                                        MouseButton::LEFT => MouseButtonMask::LEFT,
+                                        MouseButton::RIGHT => MouseButtonMask::RIGHT,
+                                        MouseButton::MIDDLE => MouseButtonMask::MIDDLE,
+                                        _ => MouseButtonMask::default(),
+                                    };
+                                    
+                                    if godot_button != MouseButton::WHEEL_UP && godot_button != MouseButton::WHEEL_DOWN {
+                                        let mut button_mask = CURRENT_BUTTON_MASK.lock().unwrap();
+                                        if pressed {
+                                            *button_mask = *button_mask | mask;
+                                        } else {
+                                            match godot_button {
+                                                MouseButton::LEFT => {
+                                                    if button_mask.is_set(MouseButtonMask::LEFT) {
+                                                        *button_mask = MouseButtonMask::from_ord(button_mask.ord() & !MouseButtonMask::LEFT.ord());
+                                                    }
+                                                },
+                                                MouseButton::RIGHT => {
+                                                    if button_mask.is_set(MouseButtonMask::RIGHT) {
+                                                        *button_mask = MouseButtonMask::from_ord(button_mask.ord() & !MouseButtonMask::RIGHT.ord());
+                                                    }
+                                                },
+                                                MouseButton::MIDDLE => {
+                                                    if button_mask.is_set(MouseButtonMask::MIDDLE) {
+                                                        *button_mask = MouseButtonMask::from_ord(button_mask.ord() & !MouseButtonMask::MIDDLE.ord());
+                                                    }
+                                                },
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    
+                                    let mut event = InputEventMouseButton::new_gd();
+                                    event.set_button_index(godot_button);
+                                    event.set_position(Vector2::new(x, y));
+                                    event.set_global_position(Vector2::new(x, y));
+                                    event.set_pressed(pressed);
+                                    
+                                    let button_mask = CURRENT_BUTTON_MASK.lock().unwrap();
+                                    event.set_button_mask(*button_mask);
+                                    
+                                    Input::singleton().parse_input_event(&event);
+                                    return;
+                                },
+
+                                "_mouse_wheel" => {
+                                    let x = json_value.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let y = json_value.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let delta_x = json_value.get("deltaX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let delta_y = json_value.get("deltaY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+
+                                    let position = Vector2::new(x, y);
+                                    let button_mask = *CURRENT_BUTTON_MASK.lock().unwrap();
+                                    let modifiers = (
+                                        json_value.get("shift").and_then(|v| v.as_bool()).unwrap_or(false),
+                                        json_value.get("ctrl").and_then(|v| v.as_bool()).unwrap_or(false),
+                                        json_value.get("alt").and_then(|v| v.as_bool()).unwrap_or(false),
+                                        json_value.get("meta").and_then(|v| v.as_bool()).unwrap_or(false),
+                                    );
+
+                                    if delta_y != 0.0 {
+                                        let button = if delta_y < 0.0 { MouseButton::WHEEL_UP } else { MouseButton::WHEEL_DOWN };
+                                        let factor = (delta_y.abs() / 100.0).max(1.0);
+                                        send_wheel_event(button, position, factor, button_mask, modifiers);
+                                    }
+
+                                    if delta_x != 0.0 {
+                                        let button = if delta_x < 0.0 { MouseButton::WHEEL_LEFT } else { MouseButton::WHEEL_RIGHT };
+                                        let factor = (delta_x.abs() / 100.0).max(1.0);
+                                        send_wheel_event(button, position, factor, button_mask, modifiers);
+                                    }
+
+                                    return;
+                                },
+
+                                "_key_down" | "_key_up" => {
+                                    let key_str = json_value.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                                    let mut event = InputEventKey::new_gd();
+                                    
+                                    let godot_key = GODOT_KEYS.get(key_str).copied().unwrap_or(Key::NONE);
+                                    
+                                    event.set_keycode(godot_key);
+                                    event.set_pressed(event_type == "_key_down");
+
+                                    event.set_shift_pressed(json_value.get("shift").and_then(|v| v.as_bool()).unwrap_or(false));
+                                    event.set_ctrl_pressed(json_value.get("ctrl").and_then(|v| v.as_bool()).unwrap_or(false));
+                                    event.set_alt_pressed(json_value.get("alt").and_then(|v| v.as_bool()).unwrap_or(false));
+                                    event.set_meta_pressed(json_value.get("meta").and_then(|v| v.as_bool()).unwrap_or(false));
+                                    
+                                    Input::singleton().parse_input_event(&event);
+                                    return;
+                                },
+                                
+                                _ => {}
+                            }
+                        }
+                    }
+                    
+                    // if we get here, this is a regular IPC message
+                    base.emit_signal("ipc_message", &[body.to_variant()]);
+                }
+            })
+            .with_on_page_load_handler({
+                let base = Arc::clone(&base);
+                move | event: PageLoadEvent, url: String | {
+                    let mut base = base.lock().unwrap();
+
+                    match event {
+                        PageLoadEvent::Started => base.emit_signal("page_load_started", &[url.to_variant()]),
+                        PageLoadEvent::Finished => base.emit_signal("page_load_finished", &[url.to_variant()]),
+                    };
+                }
+            });
+
+        if !self.url.is_empty() && !self.html.is_empty() {
+            godot_error!("[Godot WRY] You have entered both a URL and HTML code. You may only enter one at a time.")
+        }
+
+        let webview = match webview_builder.build_as_child(&window) {
+            Ok(webview) => webview,
+            Err(error) => {
+                godot_error!("RoadMedia WebView initialization failed: {error}");
+                return;
+            }
+        };
+        self.webview.replace(webview);
+
+        let mut viewport = self.base().get_tree().expect("Could not get tree").get_root().expect("Could not get viewport");
+        viewport.connect("size_changed", &Callable::from_object_method(&*self.base(), "resize"));
+
+        self.base().clone().connect("resized", &Callable::from_object_method(&*self.base(), "resize"));
+        self.base().clone().connect("visibility_changed", &Callable::from_object_method(&*self.base(), "update_visibility"));
+
+        if self.forward_input_events {
+            let forward_script = r#"
+                document.addEventListener('mousemove', (e) => {
+                    if (!document.hasFocus()) return;
+                    window.ipc.postMessage(JSON.stringify({
+                        type: '_mouse_move',
+                        x: e.clientX * window.devicePixelRatio,
+                        y: e.clientY * window.devicePixelRatio,
+                        movementX: e.movementX * window.devicePixelRatio,
+                        movementY: e.movementY * window.devicePixelRatio,
+                        button: e.button
+                    }));
+                });
+                document.addEventListener('mousedown', (e) => {
+                    if (!document.hasFocus()) return;
+                    window.ipc.postMessage(JSON.stringify({
+                        type: '_mouse_down',
+                        x: e.clientX * window.devicePixelRatio,
+                        y: e.clientY * window.devicePixelRatio,
+                        button: e.button
+                    }));
+                });
+                document.addEventListener('mouseup', (e) => {
+                    if (!document.hasFocus()) return;
+                    window.ipc.postMessage(JSON.stringify({
+                        type: '_mouse_up', 
+                        x: e.clientX * window.devicePixelRatio,
+                        y: e.clientY * window.devicePixelRatio,
+                        button: e.button
+                    }));
+                });
+                document.addEventListener('wheel', (e) => {
+                    if (!document.hasFocus()) return;
+                    window.ipc.postMessage(JSON.stringify({
+                        type: '_mouse_wheel',
+                        x: e.clientX * window.devicePixelRatio,
+                        y: e.clientY * window.devicePixelRatio,
+                        deltaX: e.deltaX,
+                        deltaY: e.deltaY,
+                        shift: e.shiftKey,
+                        ctrl: e.ctrlKey,
+                        alt: e.altKey,
+                        meta: e.metaKey
+                    }));
+                });
+                document.addEventListener('keydown', (e) => {
+                    if (!document.hasFocus()) return;
+                    const isModifier = ["Alt", "Shift", "Control", "Meta"].includes(e.key);
+                    window.ipc.postMessage(JSON.stringify({
+                        type: '_key_down',
+                        key: e.key,
+                        code: e.code,
+                        keyCode: e.keyCode,
+                        shift: isModifier ? false : e.shiftKey,
+                        ctrl: isModifier ? false : e.ctrlKey,
+                        alt: isModifier ? false : e.altKey,
+                        meta: isModifier ? false : e.metaKey
+                    }));
+                });
+                document.addEventListener('keyup', (e) => {
+                    if (!document.hasFocus()) return;
+                    const isModifier = ["Alt", "Shift", "Control", "Meta"].includes(e.key);
+                    window.ipc.postMessage(JSON.stringify({
+                        type: '_key_up',
+                        key: e.key,
+                        code: e.code,
+                        keyCode: e.keyCode,
+                        shift: isModifier ? false : e.shiftKey,
+                        ctrl: isModifier ? false : e.ctrlKey,
+                        alt: isModifier ? false : e.altKey,
+                        meta: isModifier ? false : e.metaKey
+                    }));
+                });
+            "#;
+            
+            if let Some(ref webview) = self.webview {
+                let _ = webview.evaluate_script(forward_script);
+            }
+        }
+
+        self.resize()
+    }
+
+    #[func]
+    fn post_message(&self, message: GString) {
+        if let Some(webview) = &self.webview {
+            let data = serde_json::json!({ "detail": String::from(message) });
+            let script = format!("document.dispatchEvent(new CustomEvent('message', {}))", data);
+            let _ = webview.evaluate_script(&script);
+        }
+    }
+
+    #[func]
+    fn resize(&self) {
+        if let Some(webview) = &self.webview {
+            let rect = if self.full_window_size {
+                let viewport_size = self.base().get_tree().expect("Could not get tree").get_root().expect("Could not get viewport").get_size();
+                Rect {
+                    position: PhysicalPosition::new(0, 0).into(),
+                    size: PhysicalSize::new(viewport_size.x, viewport_size.y).into(),
+                }
+            } else {
+                let pos = self.base().get_screen_position();
+                let size = self.base().get_size();
+                Rect {
+                    position: PhysicalPosition::new(pos.x, pos.y).into(),
+                    size: PhysicalSize::new(size.x, size.y).into(),
+                }
+            };
+            let _ = webview.set_bounds(rect);
+        }
+    }
+
+    #[func]
+    fn eval(&self, script: GString) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.evaluate_script(&*String::from(script));
+        }
+    }
+
+    #[func]
+    fn update_visibility(&self) {
+        if let Some(webview) = &self.webview {
+            let visibility = self.base().is_visible_in_tree();
+            if let Err(error) = webview.set_visible(visibility) {
+                godot_error!("RoadMedia WebView visibility failed: {error}");
+            }
+            self.resize()
+        }
+    }
+
+    #[func]
+    fn set_webview_visible(&self, visibility: bool) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.set_visible(visibility);
+        }
+    }
+
+    #[func]
+    fn load_html(&self, html: GString) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.load_html(&*String::from(html));
+        }
+    }
+
+    #[func]
+    fn load_url(&self, url: GString) {
+        let mut url_str = String::from(url);
+
+        if let Some(stripped) = url_str.strip_prefix("res://") {
+            let path = stripped.replace("\\", "/");
+            url_str = format!("http://res.{}", path);
+        }
+
+        if let Some(webview) = &self.webview {
+            let _ = webview.load_url(&url_str);
+        }
+    }
+
+    #[func]
+    fn is_webview_ready(&self) -> bool {
+        self.webview.is_some()
+    }
+
+    #[func]
+    fn is_game_foreground(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let Ok(handle) = GodotWindow.window_handle() else {
+                return false;
+            };
+            if let RawWindowHandle::Win32(window) = handle.as_raw() {
+                return unsafe { GetForegroundWindow() == HWND(window.hwnd.get() as _) };
+            }
+        }
+        false
+    }
+
+    #[func]
+    fn load_url_with_referer(&self, url: GString, referer: GString) -> bool {
+        let Some(webview) = &self.webview else {
+            godot_error!("RoadMedia WebView is not initialized");
+            return false;
+        };
+        let value = match wry::http::HeaderValue::from_str(&referer.to_string()) {
+            Ok(value) => value,
+            Err(error) => {
+                godot_error!("Invalid Referer header: {error}");
+                return false;
+            }
+        };
+        let mut headers = wry::http::HeaderMap::new();
+        headers.insert(wry::http::header::REFERER, value);
+        self.referer_applied.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        let result = webview.load_url_with_headers_observed(
+            &url.to_string(), headers, self.referer_applied.clone()
+        );
+        #[cfg(not(target_os = "windows"))]
+        let result = webview.load_url_with_headers(&url.to_string(), headers);
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                godot_error!("RoadMedia WebView navigation failed: {error}");
+                false
+            }
+        }
+    }
+
+    #[func]
+    fn was_referer_applied(&self) -> bool {
+        self.referer_applied.load(Ordering::SeqCst)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "tv-capture-prototype"))]
+    #[func]
+    fn request_test_capture(&self) -> bool {
+        let Some(webview) = &self.webview else {
+            godot_error!("RoadMedia test capture: WebView is not initialized");
+            return false;
+        };
+        let Ok(mut state) = self.capture_test.lock() else {
+            godot_error!("RoadMedia test capture: state lock is poisoned");
+            return false;
+        };
+        if !matches!(*state, CaptureTestState::Idle) {
+            godot_error!("RoadMedia test capture: consume the previous result first");
+            return false;
+        }
+        *state = CaptureTestState::Pending;
+        drop(state);
+        let shared = Arc::clone(&self.capture_test);
+        let result = webview.capture_test_preview(move |result| {
+            match shared.lock() {
+                Ok(mut state) => {
+                    *state = match result {
+                        Ok(bytes) => CaptureTestState::Ready(bytes),
+                        Err(error) => CaptureTestState::Failed(error),
+                    };
+                }
+                Err(_) => godot_error!("RoadMedia test capture: state lock is poisoned"),
+            }
+        });
+        if let Err(error) = result {
+            godot_error!("RoadMedia test capture failed to start: {error}");
+            if let Ok(mut state) = self.capture_test.lock() {
+                *state = CaptureTestState::Failed(error.to_string());
+            }
+            return false;
+        }
+        true
+    }
+
+    #[cfg(all(target_os = "windows", feature = "tv-capture-prototype"))]
+    #[func]
+    fn test_capture_status(&self) -> GString {
+        match self.capture_test.lock() {
+            Ok(state) => match &*state {
+                CaptureTestState::Idle => "idle".into(),
+                CaptureTestState::Pending => "pending".into(),
+                CaptureTestState::Ready(_) => "ready".into(),
+                CaptureTestState::Failed(error) => format!("error: {error}").into(),
+            },
+            Err(_) => "error: capture state lock is poisoned".into(),
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "tv-capture-prototype"))]
+    #[func]
+    fn take_test_capture(&self) -> PackedByteArray {
+        match self.capture_test.lock() {
+            Ok(mut state) => match std::mem::replace(&mut *state, CaptureTestState::Idle) {
+                CaptureTestState::Ready(bytes) => PackedByteArray::from(bytes.as_slice()),
+                other => {
+                    *state = other;
+                    godot_error!("RoadMedia test capture: no completed image is available");
+                    PackedByteArray::new()
+                }
+            },
+            Err(_) => {
+                godot_error!("RoadMedia test capture: state lock is poisoned");
+                PackedByteArray::new()
+            }
+        }
+    }
+
+    #[func]
+    fn clear_all_browsing_data(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.clear_all_browsing_data();
+        }
+    }
+
+    #[func]
+    fn close_devtools(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.close_devtools();
+        }
+    }
+
+    #[func]
+    fn open_devtools(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.open_devtools();
+        }
+    }
+
+    #[func]
+    fn is_devtools_open(&self) -> bool {
+        if let Some(webview) = &self.webview {
+            return webview.is_devtools_open();
+        }
+        false
+    }
+
+    #[func]
+    fn focus(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.focus();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[func]
+    fn set_input_enabled(&self, enabled: bool) {
+        if let Some(webview) = &self.webview {
+            webview.set_input_enabled(enabled);
+        }
+    }
+
+    #[func]
+    fn focus_parent(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.focus_parent();
+        }
+    }
+
+    #[func]
+    fn print(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.print();
+        }
+    }
+
+    #[func]
+    fn reload(&self) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.reload();
+        }
+    }
+
+    #[func]
+    fn zoom(&self, scale_factor: f64) {
+        if let Some(webview) = &self.webview {
+            let _ = webview.zoom(scale_factor);
+        }
+    }
+}
+
+fn send_wheel_event(
+    button: MouseButton,
+    position: Vector2,
+    factor: f32,
+    button_mask: MouseButtonMask,
+    modifiers: (bool, bool, bool, bool),
+) {
+    let (shift, ctrl, alt, meta) = modifiers;
+    for pressed in [true, false] {
+        let mut event = InputEventMouseButton::new_gd();
+        event.set_button_index(button);
+        event.set_position(position);
+        event.set_global_position(position);
+        event.set_pressed(pressed);
+        event.set_factor(factor);
+        event.set_button_mask(button_mask);
+        event.set_shift_pressed(shift);
+        event.set_ctrl_pressed(ctrl);
+        event.set_alt_pressed(alt);
+        event.set_meta_pressed(meta);
+        Input::singleton().parse_input_event(&event);
+    }
+}
+
+lazy_static! {
+    static ref CURRENT_BUTTON_MASK: Mutex<MouseButtonMask> = Mutex::new(MouseButtonMask::default());
+
+    static ref GODOT_KEYS: HashMap<&'static str, Key> = HashMap::from([
+        // https://docs.godotengine.org/en/stable/classes/class_%40globalscope.html#enum-globalscope-key
+
+        ("a", Key::A),
+        ("A", Key::A),
+        ("b", Key::B),
+        ("B", Key::B),
+        ("c", Key::C),
+        ("C", Key::C),
+        ("d", Key::D),
+        ("D", Key::D),
+        ("e", Key::E),
+        ("E", Key::E),
+        ("f", Key::F),
+        ("F", Key::F),
+        ("g", Key::G),
+        ("G", Key::G),
+        ("h", Key::H),
+        ("H", Key::H),
+        ("i", Key::I),
+        ("I", Key::I),
+        ("j", Key::J),
+        ("J", Key::J),
+        ("k", Key::K),
+        ("K", Key::K),
+        ("l", Key::L),
+        ("L", Key::L),
+        ("m", Key::M),
+        ("M", Key::M),
+        ("n", Key::N),
+        ("N", Key::N),
+        ("o", Key::O),
+        ("O", Key::O),
+        ("p", Key::P),
+        ("P", Key::P),
+        ("q", Key::Q),
+        ("Q", Key::Q),
+        ("r", Key::R),
+        ("R", Key::R),
+        ("s", Key::S),
+        ("S", Key::S),
+        ("t", Key::T),
+        ("T", Key::T),
+        ("u", Key::U),
+        ("U", Key::U),
+        ("v", Key::V),
+        ("V", Key::V),
+        ("w", Key::W),
+        ("W", Key::W),
+        ("x", Key::X),
+        ("X", Key::X),
+        ("y", Key::Y),
+        ("Y", Key::Y),
+        ("z", Key::Z),
+        ("Z", Key::Z),
+        
+        ("0", Key::KEY_0),
+        ("1", Key::KEY_1),
+        ("2", Key::KEY_2),
+        ("3", Key::KEY_3),
+        ("4", Key::KEY_4),
+        ("5", Key::KEY_5),
+        ("6", Key::KEY_6),
+        ("7", Key::KEY_7),
+        ("8", Key::KEY_8),
+        ("9", Key::KEY_9),
+        ("Numpad0", Key::KP_0),
+        ("Numpad1", Key::KP_1),
+        ("Numpad2", Key::KP_2),
+        ("Numpad3", Key::KP_3),
+        ("Numpad4", Key::KP_4),
+        ("Numpad5", Key::KP_5),
+        ("Numpad6", Key::KP_6),
+        ("Numpad7", Key::KP_7),
+        ("Numpad8", Key::KP_8),
+        ("Numpad9", Key::KP_9),
+        
+        ("F1", Key::F1),
+        ("F2", Key::F2),
+        ("F3", Key::F3),
+        ("F4", Key::F4),
+        ("F5", Key::F5),
+        ("F6", Key::F6),
+        ("F7", Key::F7),
+        ("F8", Key::F8),
+        ("F9", Key::F9),
+        ("F10", Key::F10),
+        ("F11", Key::F11),
+        ("F12", Key::F12),
+        ("F13", Key::F13),
+        ("F14", Key::F14),
+        ("F15", Key::F15),
+        ("F16", Key::F16),
+        ("F17", Key::F17),
+        ("F18", Key::F18),
+        ("F19", Key::F19),
+        ("F20", Key::F20),
+        ("F21", Key::F21),
+        ("F22", Key::F22),
+        ("F23", Key::F23),
+        ("F24", Key::F24),
+        
+        ("ArrowUp", Key::UP),
+        ("ArrowDown", Key::DOWN),
+        ("ArrowLeft", Key::LEFT),
+        ("ArrowRight", Key::RIGHT),
+        
+        ("Enter", Key::ENTER),
+        ("NumpadEnter", Key::KP_ENTER),
+        ("Tab", Key::TAB),
+        ("Space", Key::SPACE),
+        (" ", Key::SPACE),
+        ("Backspace", Key::BACKSPACE),
+        ("Escape", Key::ESCAPE),
+        ("CapsLock", Key::CAPSLOCK),
+        ("ScrollLock", Key::SCROLLLOCK),
+        ("NumLock", Key::NUMLOCK),
+        ("PrintScreen", Key::PRINT),
+        ("Pause", Key::PAUSE),
+        ("Insert", Key::INSERT),
+        ("Home", Key::HOME),
+        ("PageUp", Key::PAGEUP),
+        ("Delete", Key::DELETE),
+        ("End", Key::END),
+        ("PageDown", Key::PAGEDOWN),
+        
+        ("Shift", Key::SHIFT),
+        ("Control", Key::CTRL),
+        ("Alt", Key::ALT),
+        ("AltGraph", Key::ALT),
+        ("Meta", Key::META),
+        ("ContextMenu", Key::MENU),
+        
+        ("NumpadMultiply", Key::KP_MULTIPLY),
+        ("NumpadDivide", Key::KP_DIVIDE),
+        ("NumpadAdd", Key::KP_ADD),
+        ("NumpadSubtract", Key::KP_SUBTRACT),
+        ("NumpadDecimal", Key::KP_PERIOD),
+        
+        ("MediaPlayPause", Key::MEDIAPLAY),
+        ("MediaStop", Key::MEDIASTOP),
+        ("MediaTrackNext", Key::MEDIANEXT),
+        ("MediaTrackPrevious", Key::MEDIAPREVIOUS),
+        ("VolumeDown", Key::VOLUMEDOWN),
+        ("VolumeUp", Key::VOLUMEUP),
+        ("VolumeMute", Key::VOLUMEMUTE),
+        
+        ("BrowserBack", Key::BACK),
+        ("BrowserForward", Key::FORWARD),
+        ("BrowserRefresh", Key::REFRESH),
+        ("BrowserStop", Key::STOP),
+        ("BrowserSearch", Key::SEARCH),
+        ("BrowserHome", Key::HOMEPAGE),
+        
+        ("`", Key::QUOTELEFT),
+        ("~", Key::ASCIITILDE),
+        ("!", Key::EXCLAM),
+        ("@", Key::AT),
+        ("#", Key::NUMBERSIGN),
+        ("$", Key::DOLLAR),
+        ("%", Key::PERCENT),
+        ("^", Key::ASCIICIRCUM),
+        ("&", Key::AMPERSAND),
+        ("*", Key::ASTERISK),
+        ("(", Key::PARENLEFT),
+        (")", Key::PARENRIGHT),
+        ("-", Key::MINUS),
+        ("_", Key::UNDERSCORE),
+        ("=", Key::EQUAL),
+        ("+", Key::PLUS),
+        ("[", Key::BRACKETLEFT),
+        ("{", Key::BRACELEFT),
+        ("]", Key::BRACKETRIGHT),
+        ("}", Key::BRACERIGHT),
+        ("\\", Key::BACKSLASH),
+        ("|", Key::BAR),
+        (";", Key::SEMICOLON),
+        (":", Key::COLON),
+        ("'", Key::APOSTROPHE),
+        ("\"", Key::QUOTEDBL),
+        (",", Key::COMMA),
+        ("<", Key::LESS),
+        (".", Key::PERIOD),
+        (">", Key::GREATER),
+        ("/", Key::SLASH),
+        ("?", Key::QUESTION),
+    ]);
+}
