@@ -1,0 +1,5 @@
+.godot/
+__pycache__/
+RoadMedia-SharedPlayer.zip
+native/godot-wry/target/
+dev-build/
