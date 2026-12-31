@@ -1,0 +1,15 @@
+{
+  "name": "SharedPlayer",
+  "namespace": "RoadMedia",
+  "version_number": "0.2.0",
+  "description": "Development preview: shared YouTube selections and an experimental visible player.",
+  "website_url": "",
+  "dependencies": [],
+  "extra": {
+    "godot": {
+      "authors": ["RoadMedia"],
+      "compatible_mod_loader_version": ["1.0.0"],
+      "compatible_game_version": []
+    }
+  }
+}
