@@ -14,15 +14,17 @@ const RESCAN_MS := 2000
 const PAGE_SCRIPT := """(() => {
 	const frame = document.querySelector('iframe');
 	if (!frame || window.roadMedia) return;
-	const player = window.roadMedia = {state: -1, resume: false};
+	const player = window.roadMedia = {state: -1, time: 0, resume: false, volume: 100};
 	const origin = 'https://www.youtube.com';
 	const send = (data) => frame.contentWindow.postMessage(JSON.stringify(data), origin);
-	const command = (func) => send({event: 'command', func, args: []});
+	const command = (func, args = []) => send({event: 'command', func, args});
 	window.addEventListener('message', (event) => {
 		if (event.origin !== origin || event.source !== frame.contentWindow) return;
 		let data;
 		try { data = JSON.parse(event.data); } catch { return; }
 		if (data.info && typeof data.info.playerState === 'number') player.state = data.info.playerState;
+		if (data.info && typeof data.info.currentTime === 'number') player.time = data.info.currentTime;
+		if (data.event === 'onReady') command('setVolume', [player.volume]);
 	});
 	player.hide = () => {
 		player.resume = player.resume || player.state === 1 || player.state === 3;
@@ -32,7 +34,14 @@ const PAGE_SCRIPT := """(() => {
 		if (player.resume) command('playVideo');
 		player.resume = false;
 	};
-	frame.addEventListener('load', () => send({event: 'listening', id: 1, channel: 'widget'}));
+	player.setVolume = (volume) => {
+		player.volume = Math.max(0, Math.min(100, volume));
+		command('setVolume', [player.volume]);
+	};
+	frame.addEventListener('load', () => {
+		send({event: 'listening', id: 1, channel: 'widget'});
+		command('setVolume', [player.volume]);
+	});
 	const url = new URL(frame.src);
 	url.searchParams.set('enablejsapi', '1');
 	url.searchParams.set('origin', location.origin);
@@ -54,6 +63,10 @@ var _screen: MeshInstance3D
 var _next_scan := 0
 var _shown := false
 var _controls := false
+var _suspended := false
+var _user_volume := 1.0
+var _volume := -1
+var _next_volume_update := 0
 
 
 func _ready() -> void:
@@ -67,6 +80,12 @@ func is_active() -> bool:
 
 func is_shown() -> bool:
 	return _shown
+
+
+func set_user_volume(value: float) -> void:
+	_user_volume = clampf(value, 0.0, 1.0)
+	_volume = -1
+	_next_volume_update = 0
 
 
 func start(selection: Node, host: String) -> String:
@@ -195,8 +214,15 @@ func _create_player() -> String:
 	_player.call("set_input_enabled", false)
 	var player := _player
 	_player.connect("page_load_finished", func(_url: String) -> void:
-		player.call("eval", PAGE_SCRIPT))
+		player.call("eval", PAGE_SCRIPT)
+		player.call("eval", "window.roadMedia && window.roadMedia.setVolume(%d)" %
+			TVDiscovery.volume_percent(_screens, _user_volume))
+		if _suspended:
+			player.call("eval", "window.roadMedia && window.roadMedia.hide()"))
 	_shown = false
+	_suspended = false
+	_volume = -1
+	_next_volume_update = 0
 	return ""
 
 
@@ -225,6 +251,17 @@ func _process(_delta: float) -> void:
 	var usable: bool = (playing or (_controls and not is_instance_valid(menu))) \
 		and _player.call("is_game_foreground")
 	var rect := _find_rect()
+	var now := Time.get_ticks_msec()
+	if now >= _next_volume_update:
+		_next_volume_update = now + 250
+		var volume := TVDiscovery.volume_percent(_screens, _user_volume)
+		if volume != _volume:
+			_volume = volume
+			_player.call("eval", "window.roadMedia && window.roadMedia.setVolume(%d)" % volume)
+	var suspend := not usable
+	if suspend != _suspended:
+		_suspended = suspend
+		_player.call("eval", "window.roadMedia && window.roadMedia.%s()" % ("hide" if suspend else "show"))
 	var window := Rect2(Vector2.ZERO, Vector2(get_window().size))
 	var minimum := MIN_PLAYER_SIZE * maxf(1.0, DisplayServer.screen_get_dpi() / 96.0)
 	var fits := window.encloses(rect) and rect.size.x >= minimum and rect.size.y >= minimum
@@ -235,11 +272,9 @@ func _process(_delta: float) -> void:
 		if not _shown:
 			_shown = true
 			_player.call("set_webview_visible", true)
-			_player.call("eval", "window.roadMedia && window.roadMedia.show()")
 	elif _shown:
 		set_controls(false)
 		_shown = false
-		_player.call("eval", "window.roadMedia && window.roadMedia.hide()")
 		_player.call("set_webview_visible", false)
 		_player.call("focus_parent")
 

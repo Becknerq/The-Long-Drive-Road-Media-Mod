@@ -31,18 +31,45 @@ func _run() -> void:
 	selection_script.reload()
 	var selection: Node = selection_script.new()
 	root.add_child(selection)
-	var player: Node = load("res://mods-unpacked/RoadMedia-SharedPlayer/tv_youtube.gd").new()
+	# Enable IPC only in this test so the page can report its actual playback state.
+	var original: Script = load("res://mods-unpacked/RoadMedia-SharedPlayer/tv_youtube.gd")
+	var source := original.source_code.replace(
+		'"data_directory": "user://roadmedia/tv_webview"',
+		'"forward_input_events": true,\n\t\t"data_directory": "user://roadmedia/tv_webview"')
+	if source == original.source_code:
+		_fail("Could not enable test-only IPC.")
+		return
+	var instrumented := GDScript.new()
+	instrumented.source_code = source
+	instrumented.take_over_path("res://mods-unpacked/RoadMedia-SharedPlayer/tv_youtube_instrumented.gd")
+	if instrumented.reload() != OK:
+		_fail("Could not load the instrumented TV player.")
+		return
+	var player: Node = instrumented.new()
 	root.add_child(player)
 	var error: String = player.start(selection, args[1])
 	if not error.is_empty():
 		_fail(error)
 		return
 
+	root.grab_focus()
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	if not await _wait_shown(player, true):
-		_fail("The player was not shown over the facing TV.")
+		_fail("The player was not shown over the facing TV (foreground %s, mouse %d, rect %s, window %s)." %
+			[player._player.call("is_game_foreground"), Input.mouse_mode, str(player.screen_rect(screen)), str(root.size)])
 		return
 	var native: Control = player._player
+	var report := {"state": -1, "time": -1.0, "volume": -1}
+	native.connect("ipc_message", func(message: String) -> void:
+		var data: Variant = JSON.parse_string(message)
+		if data is Dictionary and data.get("roadmedia") == "test-state":
+			report.merge(data, true))
+	await create_timer(5.0).timeout
+	native.call("eval", """document.querySelector('iframe').contentWindow.postMessage(
+		JSON.stringify({event: 'command', func: 'playVideo', args: []}), 'https://www.youtube.com')""")
+	if not await _wait_state(native, report, 1):
+		_fail("YouTube did not start playing: " + str(report))
+		return
 	var expected: Rect2 = player.screen_rect(screen)
 	if native.get_screen_position() != expected.position or native.size != expected.size:
 		_fail("The player does not cover the screen: %s %s, expected %s." % [native.get_screen_position(), native.size, expected])
@@ -58,6 +85,19 @@ func _run() -> void:
 	if not await _wait_shown(player, false):
 		_fail("The player stayed visible while looking away.")
 		return
+	await _update_report(native)
+	var time_away: float = report.time
+	await create_timer(2.5).timeout
+	await _update_report(native)
+	if report.state != 1 or time_away < 0 or report.time < time_away + 1.0:
+		_fail("Video did not continue while looking away: " + str(report))
+		return
+	player.set_user_volume(0.4)
+	await create_timer(0.5).timeout
+	await _update_report(native)
+	if report.volume != 40:
+		_fail("TV volume did not update while looking away: " + str(report))
+		return
 	camera.rotation.y = 0.0
 	if not await _wait_shown(player, true):
 		_fail("The player did not return.")
@@ -70,6 +110,13 @@ func _run() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	if not await _wait_shown(player, false):
 		_fail("The player stayed visible over a game menu.")
+		return
+	if not await _wait_state(native, report, 2):
+		_fail("YouTube did not pause over a game menu.")
+		return
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	if not await _wait_state(native, report, 1):
+		_fail("YouTube did not resume after closing the menu.")
 		return
 	player.stop()
 	if player.is_active():
@@ -126,6 +173,21 @@ func _wait_shown(player: Node, shown: bool) -> bool:
 		await process_frame
 	await create_timer(0.3).timeout
 	return player.is_shown() == shown
+
+
+func _wait_state(webview: Control, report: Dictionary, state: int) -> bool:
+	var deadline := Time.get_ticks_msec() + 12000
+	while report.state != state and Time.get_ticks_msec() < deadline:
+		await _update_report(webview)
+	return report.state == state
+
+
+func _update_report(webview: Control) -> void:
+	webview.call("eval", """window.roadMedia && window.ipc.postMessage(JSON.stringify({
+		roadmedia: 'test-state', state: window.roadMedia.state, time: window.roadMedia.time,
+		volume: window.roadMedia.volume
+	}))""")
+	await create_timer(0.5).timeout
 
 
 func _fail(message: String) -> void:

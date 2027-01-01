@@ -1,21 +1,26 @@
-import sys
+import argparse
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 root = Path(__file__).resolve().parent
 source = root / "mods-unpacked" / "RoadMedia-SharedPlayer"
-output = root / "RoadMedia-SharedPlayer.zip"
 target = root / "native" / "godot-wry" / "target"
 native_binary = target / "release" / "godot_wry.dll"
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--browser-tv", action="store_true")
+parser.add_argument("--output", type=Path, help="Write the ZIP to a different path")
+args = parser.parse_args()
+
 # --browser-tv builds a separate local test package with the capture prototype.
-browser_tv = sys.argv[1:] == ["--browser-tv"]
-if sys.argv[1:] and not browser_tv:
-    raise SystemExit("Usage: python package.py [--browser-tv]")
+browser_tv = args.browser_tv
+output = root / "RoadMedia-SharedPlayer.zip"
 if browser_tv:
     output = root / "dev-build" / "RoadMedia-SharedPlayer.zip"
-    output.parent.mkdir(exist_ok=True)
     native_binary = target / "capture-prototype" / "release" / "godot_wry.dll"
+if args.output:
+    output = args.output.resolve()
+output.parent.mkdir(parents=True, exist_ok=True)
 
 if not native_binary.is_file():
     raise SystemExit("Build the native WebView extension before packaging.")

@@ -1,6 +1,8 @@
+import os
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if len(sys.argv) != 2:
@@ -15,4 +17,7 @@ command = [
     sys.argv[1], "--headless", "--path", str(root),
     "--script", "res://tests/test_media.gd", "--", port,
 ]
-subprocess.run(command, check=True, timeout=30)
+with tempfile.TemporaryDirectory(prefix="roadmedia-tests-") as appdata:
+    env = os.environ.copy()
+    env["APPDATA"] = appdata
+    subprocess.run(command, check=True, timeout=30, env=env)

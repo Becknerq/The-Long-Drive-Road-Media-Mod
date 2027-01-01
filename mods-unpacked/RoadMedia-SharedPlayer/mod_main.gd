@@ -5,6 +5,10 @@ const YouTubePlayer := preload("youtube_player.gd")
 const TVDiscovery := preload("tv_discovery.gd")
 const TVTestDisplay := preload("tv_test_display.gd")
 const TVYouTube := preload("tv_youtube.gd")
+const RadioBrowser := preload("radio_browser.gd")
+const RadioController := preload("radio_controller.gd")
+const RadioInteraction := preload("radio_interaction.gd")
+const VolumeSettings := preload("volume_settings.gd")
 const CONFIG_PATH := "user://roadmedia_player.cfg"
 const BROWSER_TV_TEST := "res://mods-unpacked/RoadMedia-SharedPlayer/browser_tv_test.gd"
 const TV_MODEL_YOUTUBE := "res://mods-unpacked/RoadMedia-SharedPlayer/tv_model_youtube.gd"
@@ -15,10 +19,17 @@ var _tv_test: Node
 var _browser_tv_test: Node
 var _tv_youtube: Node
 var _tv_model: Node
+var _radio_browser: CanvasLayer
+var _radio: Node
+var _volumes := VolumeSettings.new()
+var _volume_error := ""
 
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	_volume_error = _volumes.load_settings()
+	if not _volume_error.is_empty():
+		push_warning("RoadMedia: " + _volume_error)
 	_selection = SharedSelection.new()
 	_selection.name = "SharedSelection"
 	add_child(_selection)
@@ -26,6 +37,16 @@ func _ready() -> void:
 	add_child(_tv_test)
 	_tv_youtube = TVYouTube.new()
 	add_child(_tv_youtube)
+	_tv_youtube.set_user_volume(_volumes.video)
+	_radio = RadioController.new()
+	_radio.name = "RadioController"
+	add_child(_radio)
+	_radio.set_user_volume(_volumes.radio)
+	var radio_interaction := RadioInteraction.new()
+	radio_interaction.open_browser = _open_radio_browser
+	radio_interaction.is_blocked = func() -> bool:
+		return is_instance_valid(_window) or is_instance_valid(_radio_browser)
+	add_child(radio_interaction)
 	# Only present in development packages.
 	if FileAccess.file_exists(BROWSER_TV_TEST):
 		_browser_tv_test = load(BROWSER_TV_TEST).new()
@@ -40,6 +61,38 @@ func _ready() -> void:
 			if _browser_tv_test:
 				_browser_tv_test.stop()
 		add_child(_tv_model)
+		_tv_model.set_user_volume(_volumes.video)
+
+
+func _add_volume_slider(column: Control, label_text: String, initial: float, changed: Callable) -> void:
+	var row := HBoxContainer.new()
+	column.add_child(row)
+	var label := Label.new()
+	label.text = label_text
+	label.custom_minimum_size.x = 100
+	row.add_child(label)
+	var slider := HSlider.new()
+	slider.name = label_text.replace(" ", "") + "Slider"
+	slider.max_value = 100
+	slider.step = 1
+	slider.value = initial * 100.0
+	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(slider)
+	var percent := Label.new()
+	percent.custom_minimum_size.x = 44
+	percent.text = "%d%%" % roundi(slider.value)
+	row.add_child(percent)
+	slider.value_changed.connect(func(value: float) -> void:
+		percent.text = "%d%%" % roundi(value)
+		changed.call(value / 100.0))
+
+
+func _open_radio_browser() -> void:
+	if is_instance_valid(_radio_browser):
+		return
+	_radio_browser = RadioBrowser.new()
+	_radio_browser.controller = _radio
+	get_tree().root.add_child(_radio_browser)
 
 
 func _add_play_for_everyone_button(buttons: Control, link: LineEdit, hosted: LineEdit, status: Label, config: ConfigFile) -> void:
@@ -129,6 +182,8 @@ func _add_browser_tv_button(window: Node, buttons: Control, status: Label) -> vo
 func _exit_tree() -> void:
 	if is_instance_valid(_window):
 		_window.queue_free()
+	if is_instance_valid(_radio_browser):
+		_radio_browser.queue_free()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -209,6 +264,25 @@ func _open_window() -> void:
 			status.text = "The saved Surge address is invalid; enter it again."
 	elif config_error != ERR_FILE_NOT_FOUND:
 		status.text = "Could not read the player settings: " + error_string(config_error)
+	var volume_status := Label.new()
+	volume_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	volume_status.text = _volume_error
+	column.add_child(volume_status)
+	var save_volumes := func() -> void:
+		_volume_error = _volumes.save_settings()
+		volume_status.text = _volume_error
+		if not _volume_error.is_empty():
+			push_warning("RoadMedia: " + _volume_error)
+	_add_volume_slider(column, "TV volume", _volumes.video, func(value: float) -> void:
+		_volumes.video = value
+		_tv_youtube.set_user_volume(value)
+		if _tv_model:
+			_tv_model.set_user_volume(value)
+		save_volumes.call())
+	_add_volume_slider(column, "Radio volume", _volumes.radio, func(value: float) -> void:
+		_volumes.radio = value
+		_radio.set_user_volume(value)
+		save_volumes.call())
 	var buttons := HBoxContainer.new()
 	column.add_child(buttons)
 	var share := Button.new()
@@ -259,6 +333,13 @@ func _open_window() -> void:
 		var party := HBoxContainer.new()
 		column.add_child(party)
 		_add_play_for_everyone_button(party, link, hosted, status, config)
+	var radio := Button.new()
+	radio.name = "InternetRadioButton"
+	radio.text = "Browse internet radio"
+	radio.pressed.connect(func() -> void:
+		_open_radio_browser()
+		window.queue_free())
+	column.add_child(radio)
 	var close := Button.new()
 	close.text = "Close"
 	close.pressed.connect(window.queue_free)

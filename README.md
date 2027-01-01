@@ -1,7 +1,7 @@
 # The Long Drive Road Media Mod
 
-Watch YouTube videos and livestreams on the TVs in The Long Drive (Godot
-version), alone or with friends.
+Watch YouTube videos and livestreams on the TVs, and listen to internet radio
+on the radios, in The Long Drive (Godot version), alone or with friends.
 
 **Experimental.** Windows only. Not affiliated with The Long Drive, YouTube or
 Google.
@@ -52,6 +52,22 @@ For the TV buttons, enter `https://road-media-player.surge.sh` or your own
 published copy of `hosted-player` in the address field. The **Test TV** and
 **Test browser TV** buttons are developer tests.
 
+Videos keep playing when you look away from the TV. The **TV volume** and
+**Radio volume** sliders are separate, local to you and saved.
+
+## Internet radio
+
+Aim at an in-game radio and press **J**, or press Ctrl+Shift+Y and choose
+**Browse internet radio**. Search by station name, or choose **World map** and
+pick a pin. Then choose **Play here** (only you) or **Play for everyone**
+(host only). Turn on a radio nearby: the sound follows its power, volume and
+distance.
+
+- **Stop here** affects only you; **Stop shared** is host-only.
+- The map shows up to 1,000 popular stations with known locations, and some
+  locations are approximate.
+- Some stations are offline or use formats that cannot be played.
+
 In multiplayer everyone needs the same ZIP and a loaded TV, and only the host
 chooses the video. With **Play for everyone**, other players do not need to
 press anything; those without a saved address use
@@ -72,6 +88,11 @@ press anything; those without a saved address use
 Playing a video connects your PC to Surge (the player page) and to YouTube,
 under their privacy policies. The embedded browser keeps its cache and YouTube
 site data in the game's user folder under `roadmedia`.
+
+Internet radio connects you to [Radio Browser](https://www.radio-browser.info/)
+and to the station's server. The world map also downloads MapLibre GL JS from
+unpkg and map data from OpenFreeMap (OpenMapTiles, OpenStreetMap). All of
+these receive your IP address.
 
 ## Verify your download
 

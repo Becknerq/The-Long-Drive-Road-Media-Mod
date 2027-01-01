@@ -46,6 +46,11 @@ func _run() -> void:
 	if not error.is_empty():
 		_fail(error)
 		return
+	var report := {"state": -1, "time": -1.0, "volume": -1}
+	player._webview.connect("ipc_message", func(message: String) -> void:
+		var data: Variant = JSON.parse_string(message)
+		if data is Dictionary and data.get("roadmedia") == "test-state":
+			report.merge(data, true))
 	var deadline := Time.get_ticks_msec() + 25000
 	while player.frame_count() < 2 and player.is_active() and Time.get_ticks_msec() < deadline:
 		await process_frame
@@ -78,14 +83,37 @@ func _run() -> void:
 	camera.rotation.y = PI
 	await create_timer(1.5).timeout
 	var stopped_at: int = player.frame_count()
-	await create_timer(1.0).timeout
+	await _update_report(player._webview)
+	var time_away: float = report.time
+	await create_timer(2.5).timeout
+	await _update_report(player._webview)
 	if player.frame_count() != stopped_at:
 		_fail("Capture continued with no TV in view.")
+		return
+	if report.state != 1 or time_away < 0 or report.time < time_away + 1.0:
+		_fail("Video did not continue while looking away: " + str(report))
+		return
+	player.set_user_volume(0.25)
+	await _update_report(player._webview)
+	if report.volume != 25:
+		_fail("TV volume did not update while looking away: " + str(report))
 		return
 	camera.rotation.y = 0.0
 	await create_timer(2.0).timeout
 	if player.frame_count() <= stopped_at:
 		_fail("Capture did not resume.")
+		return
+	player.toggle_pause()
+	await create_timer(1.0).timeout
+	await _update_report(player._webview)
+	if report.state != 2:
+		_fail("Explicit pause did not pause playback.")
+		return
+	player.toggle_pause()
+	await create_timer(1.0).timeout
+	await _update_report(player._webview)
+	if report.state != 1:
+		_fail("Explicit resume did not resume playback.")
 		return
 	player.stop()
 	if screen.material_override != original:
@@ -93,6 +121,14 @@ func _run() -> void:
 		return
 	print("TV model YouTube test passed.")
 	quit(0)
+
+
+func _update_report(webview: Control) -> void:
+	webview.call("eval", """window.roadMedia && window.ipc.postMessage(JSON.stringify({
+		roadmedia: 'test-state', state: window.roadMedia.state, time: window.roadMedia.time,
+		volume: window.roadMedia.volume
+	}))""")
+	await create_timer(0.5).timeout
 
 
 func _fail(message: String) -> void:

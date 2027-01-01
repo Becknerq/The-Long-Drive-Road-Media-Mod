@@ -55,6 +55,7 @@ func _run() -> void:
 		var player: Node = load(BASE + "tv_model_youtube.gd").new()
 		player.name = "TVModelYouTube"
 		branch.add_child(player)
+		player.set_user_volume(0.25 if side == "Host" else 0.75)
 		players.append(player)
 	await create_timer(1.0).timeout
 
@@ -79,10 +80,13 @@ func _run() -> void:
 		players[index]._webview.connect("ipc_message", _on_message.bind(index))
 	await create_timer(6.0).timeout
 	for player in players:
-		player._webview.call("eval", "window.ipc.postMessage(JSON.stringify({probe: window.roadMedia.time + (Date.now() - window.roadMedia.timeAt) / 1000, state: window.roadMedia.state}))")
+		player._webview.call("eval", "window.ipc.postMessage(JSON.stringify({probe: window.roadMedia.time + (Date.now() - window.roadMedia.timeAt) / 1000, state: window.roadMedia.state, volume: window.roadMedia.volume}))")
 	await create_timer(1.0).timeout
 	if _positions.size() != 2 or _positions[0].state != 1 or _positions[1].state != 1:
 		_fail("Both videos should be playing: " + str(_positions))
+		return
+	if _positions[0].volume != 25 or _positions[1].volume != 75:
+		_fail("Shared playback did not preserve each player's volume: " + str(_positions))
 		return
 	var gap := absf(_positions[0].probe - _positions[1].probe)
 	print("Positions: host %.2f s, client %.2f s, gap %.2f s." % [_positions[0].probe, _positions[1].probe, gap])

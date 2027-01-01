@@ -1,7 +1,7 @@
 extends Node
 
 # Development-only: draws the official YouTube player onto the TV model's screen.
-# Nothing is downloaded or saved, and the player is paused while no TV is in view.
+# Nothing is downloaded or saved; frame capture pauses while no TV is in view.
 
 const CaptureStream := preload("browser_capture_stream.gd")
 const TVTestDisplay := preload("tv_test_display.gd")
@@ -11,7 +11,6 @@ const YouTubePlayer := preload("youtube_player.gd")
 # Matches the screen's shape and stays above YouTube's 200px minimum.
 const PLAYER_SIZE := Vector2(480, 352)
 const MAX_DISTANCE := 15.0
-const FULL_VOLUME_DISTANCE := 2.0
 const LOAD_TIMEOUT_MS := 20000
 const READY_TIMEOUT_MS := 30000
 const PING_TIMEOUT_MS := 2000
@@ -84,6 +83,7 @@ var _first_frame_at := 0
 var _visible := true
 var _paused := false
 var _volume := -1
+var _user_volume := 1.0
 var _next_update := 0
 var _holding := false
 var _prepared := false
@@ -107,6 +107,14 @@ func is_active() -> bool:
 
 func frame_count() -> int:
 	return _stream.frame_count if is_instance_valid(_stream) else 0
+
+
+func set_user_volume(value: float) -> void:
+	_user_volume = clampf(value, 0.0, 1.0)
+	_volume = -1
+	_next_update = 0
+	if is_instance_valid(_webview) and _loaded_at > 0:
+		_update_volume()
 
 
 func start(selection: Node, host: String, hold := false) -> String:
@@ -148,6 +156,8 @@ func start(selection: Node, host: String, hold := false) -> String:
 	_webview.connect("page_load_finished", func(_url: String) -> void:
 		_webview.call("eval", TVYouTube.PAGE_SCRIPT)
 		_webview.call("eval", SYNC_SCRIPT)
+		_webview.call("eval", "window.roadMedia && window.roadMedia.setVolume(%d)" %
+			TVDiscovery.volume_percent(_screens, _user_volume))
 		_loaded_at = Time.get_ticks_msec())
 	_webview.connect("ipc_message", _on_page_message)
 	_holding = hold
@@ -254,7 +264,7 @@ func _begin_after(delay_ms: int) -> void:
 		return
 	_holding = false
 	_go_at = Time.get_ticks_msec()
-	# Give playback a moment to begin before the out-of-view check can pause it.
+	# Give playback a moment to begin before updating its display and volume.
 	_next_update = _go_at + 1500
 	_webview.call("eval", "window.roadMedia && window.roadMedia.go && window.roadMedia.go()")
 
@@ -344,28 +354,21 @@ func _process(_delta: float) -> void:
 	if now < _next_update:
 		return
 	_next_update = now + 200
-	var distance := _nearest_visible_distance()
-	var visible := distance < MAX_DISTANCE
+	var visible := _nearest_visible_distance() < MAX_DISTANCE
 	if visible != _visible:
 		_visible = visible
-		if visible:
-			_webview.call("eval", "window.roadMedia && window.roadMedia.show()")
-			_stream.set_process(true)
-			if not _paused:
-				_catch_up()
-		else:
-			_webview.call("eval", "window.roadMedia && window.roadMedia.hide()")
-			_stream.set_process(false)
-	if visible:
-		var volume := roundi(100.0 * minf(1.0, FULL_VOLUME_DISTANCE / maxf(distance, 0.01)))
-		if volume != _volume:
-			_volume = volume
-			_command("setVolume", [volume])
+		_stream.set_process(visible)
+	_update_volume()
 	if _stream.frame_count > 1:
 		status = "YouTube on the TV model: %.1f fps. Ctrl+Shift+P plays or pauses." % [
 			(_stream.frame_count - 1) * 1000.0 / maxf(1.0, now - _first_frame_at)]
 
 
+func _update_volume() -> void:
+	var volume := TVDiscovery.volume_percent(_screens, _user_volume)
+	if volume != _volume:
+		_volume = volume
+		_webview.call("eval", "window.roadMedia && window.roadMedia.setVolume(%d)" % volume)
 func _command(function: String, arguments: Array = []) -> void:
 	var message := JSON.stringify({"event": "command", "func": function, "args": arguments})
 	_webview.call("eval", "document.querySelector('iframe')?.contentWindow.postMessage(%s, 'https://www.youtube.com')" % JSON.stringify(message))

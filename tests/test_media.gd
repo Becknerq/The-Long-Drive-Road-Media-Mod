@@ -6,6 +6,10 @@ const ModMain := preload("res://mods-unpacked/RoadMedia-SharedPlayer/mod_main.gd
 const YouTubePlayer := preload("res://mods-unpacked/RoadMedia-SharedPlayer/youtube_player.gd")
 const TVDiscovery := preload("res://mods-unpacked/RoadMedia-SharedPlayer/tv_discovery.gd")
 const TVTestDisplay := preload("res://mods-unpacked/RoadMedia-SharedPlayer/tv_test_display.gd")
+const RadioDirectory := preload("res://mods-unpacked/RoadMedia-SharedPlayer/radio_directory.gd")
+const RadioBrowser := preload("res://mods-unpacked/RoadMedia-SharedPlayer/radio_browser.gd")
+const RadioMap := preload("res://mods-unpacked/RoadMedia-SharedPlayer/radio_map.gd")
+const VolumeSettings := preload("res://mods-unpacked/RoadMedia-SharedPlayer/volume_settings.gd")
 const FIRST := "Abc_def-123"
 const SECOND := "abcdefghijk"
 
@@ -19,6 +23,20 @@ var seen: Array[String] = []
 class BackgroundPlayer extends Control:
 	func is_game_foreground() -> bool:
 		return false
+
+
+class FakeMapController extends Node:
+	signal status_changed(text: String)
+	var local_id := ""
+	var shared_id := ""
+
+	func play_local(id: String) -> String:
+		local_id = id
+		return ""
+
+	func play_shared(id: String) -> String:
+		shared_id = id
+		return ""
 
 
 func _initialize() -> void:
@@ -38,7 +56,13 @@ func _run() -> void:
 		return
 	if not _test_player_requirements():
 		return
+	if not _test_radio_directory():
+		return
+	if not _test_radio_map():
+		return
 	if not _test_tv_discovery():
+		return
+	if not _test_tv_volume() or not _test_volume_settings():
 		return
 	if not _test_tv_test_display():
 		return
@@ -84,6 +108,74 @@ func _run() -> void:
 		return
 	client_api.multiplayer_peer = client_peer
 	create_timer(12.0).timeout.connect(func() -> void: _fail("Timed out: %s" % str(seen)))
+
+
+func _test_radio_directory() -> bool:
+	var servers := RadioDirectory.parse_servers([
+		{"name": "FI1.api.radio-browser.info"},
+		{"name": "fi1.api.radio-browser.info"},
+		{"name": "bad.api.radio-browser.info.evil.example"},
+		{"name": 123},
+	])
+	if servers != ["fi1.api.radio-browser.info"]:
+		_fail("Radio directory server validation failed: " + str(servers))
+		return false
+	var stations := RadioDirectory.parse_stations([
+		{"name": " Example ", "stationuuid": "01234567-89ab-cdef-0123-456789abcdef", "countrycode": "US"},
+		{"name": "Bad", "stationuuid": "not-a-uuid"},
+		{"name": "", "stationuuid": "01234567-89ab-cdef-0123-456789abcdef"},
+	])
+	if stations.size() != 1 or stations[0]["name"] != "Example" or stations[0]["country"] != "US":
+		_fail("Radio station validation failed: " + str(stations))
+		return false
+	var browser := RadioBrowser.new()
+	root.add_child(browser)
+	if browser._directory == null or browser._results == null:
+		_fail("Radio browser did not initialize.")
+		return false
+	browser.queue_free()
+	print("Radio browser validation passed")
+	return true
+
+
+func _test_radio_map() -> bool:
+	var id := "01234567-89ab-cdef-0123-456789abcdef"
+	var data := [
+		{"stationuuid": id, "name": "Located", "countrycode": "US", "geo_lat": 0.0, "geo_long": -73.5},
+		{"stationuuid": "01234567-89ab-cdef-0123-456789abcdee", "name": "Missing", "geo_lat": null, "geo_long": 2},
+		{"stationuuid": "01234567-89ab-cdef-0123-456789abcded", "name": "Invalid", "geo_lat": 91, "geo_long": 2},
+	]
+	var stations := RadioDirectory.parse_stations(data, 1000, true)
+	if stations.size() != 1 or stations[0]["lat"] != 0.0 or stations[0]["lon"] != -73.5:
+		_fail("Map station coordinates were not validated.")
+		return false
+	var directory := RadioDirectory.new()
+	if directory.search_map("", "USA").is_empty() or directory.search_map("", "1!").is_empty():
+		_fail("Invalid map country filters were accepted.")
+		return false
+	directory.free()
+	var map := RadioMap.new()
+	var controller := FakeMapController.new()
+	map.controller = controller
+	map._selected = Label.new()
+	map._status = Label.new()
+	map._stations[id] = stations[0]
+	map._on_map_message(JSON.stringify({"roadmedia_map": "select", "id": "not-a-station"}))
+	if not map._selected_id.is_empty():
+		_fail("Map accepted a station outside the current results.")
+		return false
+	map._on_map_message(JSON.stringify({"roadmedia_map": "select", "id": id}))
+	map._play(false)
+	map._play(true)
+	if controller.local_id != id or controller.shared_id != id or map._selected.text != "Located (US)":
+		_fail("Map station selection did not reach local and shared radio playback.")
+		return false
+	map._selected.free()
+	map._status.free()
+	map.free()
+	controller.free()
+	print("Radio map station selection passed")
+	return true
 
 
 func _test_links() -> bool:
@@ -223,12 +315,82 @@ func _test_tv_test_display() -> bool:
 	return true
 
 
+func _test_tv_volume() -> bool:
+	var viewport := SubViewport.new()
+	viewport.size = Vector2i(640, 480)
+	root.add_child(viewport)
+	var camera := Camera3D.new()
+	viewport.add_child(camera)
+	camera.make_current()
+	var screen := MeshInstance3D.new()
+	screen.mesh = QuadMesh.new()
+	screen.position = Vector3(0, 0, -10)
+	viewport.add_child(screen)
+	var screens: Array[MeshInstance3D] = [screen]
+	if TVDiscovery.volume_percent(screens, 1.0) != 20:
+		_fail("TV volume did not fade with distance.")
+		return false
+	camera.rotation.y = PI
+	if TVDiscovery.volume_percent(screens, 0.5) != 10:
+		_fail("TV volume did not honor the slider while looking away.")
+		return false
+	screen.position.z = -15
+	if TVDiscovery.volume_percent(screens, 1.0) != 0:
+		_fail("TV audio was not muted out of range.")
+		return false
+	viewport.queue_free()
+	print("TV distance and volume passed")
+	return true
+
+
+func _test_volume_settings() -> bool:
+	var path := "user://roadmedia_test_volume.cfg"
+	var settings := VolumeSettings.new()
+	if not settings.load_settings(path).is_empty() or settings.video != 1.0 or settings.radio != 1.0:
+		_fail("Default volume settings were not 100%.")
+		return false
+	settings.video = 0.35
+	settings.radio = 0.0
+	if not settings.save_settings(path).is_empty():
+		_fail("Volume settings could not be saved.")
+		return false
+	var restored := VolumeSettings.new()
+	if not restored.load_settings(path).is_empty() or not is_equal_approx(restored.video, 0.35) or restored.radio != 0.0:
+		_fail("Volume settings did not persist independently.")
+		return false
+	var invalid := ConfigFile.new()
+	invalid.set_value("volume", "video", "invalid")
+	if invalid.save(path) != OK:
+		_fail("Could not create an invalid settings fixture.")
+		return false
+	var broken := VolumeSettings.new()
+	if broken.load_settings(path).is_empty() or broken.save_settings(path).is_empty():
+		_fail("Invalid volume settings were not reported and protected from overwrite.")
+		return false
+	print("Volume settings persistence passed")
+	return true
+
+
 func _test_overlay() -> bool:
 	var mod := ModMain.new()
 	root.add_child(mod)
 	mod._open_window()
 	if not is_instance_valid(mod._window):
 		_fail("Preview window did not open.")
+		return false
+	var tv_slider := mod._window.find_child("TVvolumeSlider", true, false) as HSlider
+	var radio_slider := mod._window.find_child("RadiovolumeSlider", true, false) as HSlider
+	if not tv_slider or not radio_slider:
+		_fail("TV or radio volume control is missing.")
+		return false
+	tv_slider.value = 25
+	radio_slider.value = 70
+	var saved := VolumeSettings.new()
+	if not saved.load_settings().is_empty() or not is_equal_approx(saved.video, 0.25) \
+			or not is_equal_approx(saved.radio, 0.7) \
+			or not is_equal_approx(mod._tv_youtube._user_volume, 0.25) \
+			or not is_equal_approx(mod._radio._user_volume, 0.7):
+		_fail("Volume sliders did not update players and saved settings.")
 		return false
 	var error: String = mod._selection.select_url("https://youtu.be/" + FIRST)
 	if not error.is_empty():
@@ -247,7 +409,14 @@ func _test_overlay() -> bool:
 	if player_slot.visible or player_slot.get_child_count() != 0:
 		_fail("Losing foreground focus did not close the player.")
 		return false
-	mod._window.queue_free()
+	var radio_button := mod._window.find_child("InternetRadioButton", true, false) as Button
+	if not radio_button:
+		_fail("Radio browser button is missing.")
+		return false
+	radio_button.pressed.emit()
+	if not is_instance_valid(mod._radio_browser) or mod._radio_browser.controller != mod._radio:
+		_fail("Radio browser did not open with its playback controller.")
+		return false
 	mod.queue_free()
 	print("Preview window passed")
 	return true
